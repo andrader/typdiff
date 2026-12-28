@@ -1,5 +1,7 @@
 use std::fmt::Write;
 
+use typst_syntax::{LinkedNode, Side, SyntaxKind};
+
 use crate::{Block, BlockKind, DiffResult, DiffSpan, SpanTag, TypstLabel};
 
 const PREAMBLE: &str = r##"#let diff-added(body) = {
@@ -244,17 +246,16 @@ fn write_enum_prefix(number: Option<usize>, out: &mut String) {
 /// - When `escape_refs` is true, `@` is escaped as `\@` and `<` is escaped
 ///   as `\<` to suppress reference resolution and label creation (used for
 ///   deleted content where the referenced label may no longer exist or would
-///   create duplicates). Label literals in code (`#ref(<label>)`,
-///   `#cite(<key>)`, `#link(<label>)[..]`, at any argument position) are left
-///   unchanged because they are code arguments rather than content labels
-///   (see [`code_label_offsets`]).
+///   create duplicates). Only markup is escaped, not code, strings, raw text,
+///   URLs or equations (see [`is_markup_at`]).
 fn escape_content(s: &str, escape_refs: bool) -> String {
     let mut result = String::with_capacity(s.len());
     let mut depth: i32 = 0;
-    let code_labels = if escape_refs {
-        code_label_offsets(s)
-    } else {
-        Vec::new()
+    let syntax = escape_refs.then(|| typst_syntax::parse(s));
+    let is_markup_ref = |offset| {
+        syntax
+            .as_ref()
+            .is_some_and(|root| is_markup_at(&LinkedNode::new(root), offset))
     };
     for (i, ch) in s.char_indices() {
         match ch {
@@ -271,16 +272,11 @@ fn escape_content(s: &str, escape_refs: bool) -> String {
                     result.push(']');
                 }
             }
-            '@' if escape_refs => {
+            // Escape bare references and labels so they neither resolve nor
+            // create anchors.
+            '@' | '<' if is_markup_ref(i) => {
                 result.push('\\');
-                result.push('@');
-            }
-            // Bare deleted labels are escaped so they do not create anchors.
-            // A label literal in code (`#cite(<key>)`, `#ref(<sec>)`) is an
-            // argument, not an anchor, and must stay bare.
-            '<' if escape_refs && !code_labels.contains(&i) => {
-                result.push('\\');
-                result.push('<');
+                result.push(ch);
             }
             _ => result.push(ch),
         }
@@ -295,28 +291,18 @@ fn escape_content(s: &str, escape_refs: bool) -> String {
     result
 }
 
-/// Byte offsets of the label literals in `s` that are code expressions
-/// (`#cite(<key>)`, `#link(<sec>)[..]`, `#let l = <a>`) rather than markup
-/// labels (`text <lbl>`).
+/// True when the `<` or `@` at `offset` is markup, so Typst could read it as a
+/// label or a reference.
 ///
-/// Typst parses both as a `Label` node. They differ in the parent: a markup
-/// label sits directly in `Markup` (also inside a content block), a code label
-/// in an argument list, binding or other expression. A label whose text is cut
-/// by a syntax error is not a `Label` node and is treated as markup.
-fn code_label_offsets(s: &str) -> Vec<usize> {
-    fn walk(node: &typst_syntax::LinkedNode, out: &mut Vec<usize>) {
-        use typst_syntax::SyntaxKind::{Label, Markup};
-        if node.kind() == Label && node.parent().is_some_and(|parent| parent.kind() != Markup) {
-            out.push(node.offset());
-        }
-        for child in node.children() {
-            walk(&child, out);
-        }
-    }
-    let root = typst_syntax::parse(s);
-    let mut out = Vec::new();
-    walk(&typst_syntax::LinkedNode::new(&root), &mut out);
-    out
+/// The same character in code (`#cite(<key>)`), a string, raw text, a URL or an
+/// equation has another parent or node kind. There a backslash would be a syntax
+/// error or change the content.
+fn is_markup_at(root: &LinkedNode, offset: usize) -> bool {
+    use SyntaxKind::{Error, Label, Markup, Ref, RefMarker, Text};
+    root.leaf_at(offset, Side::After).is_none_or(|leaf| {
+        matches!(leaf.kind(), Text | Label | RefMarker | Error)
+            && matches!(leaf.parent_kind(), Some(Markup | Ref))
+    })
 }
 
 #[cfg(test)]
@@ -405,6 +391,21 @@ mod tests {
         );
         // Not a label literal at all.
         assert_eq!(escape_content("a < b", true), "a \\< b");
+    }
+
+    #[test]
+    fn test_escape_content_non_markup_not_escaped() {
+        for s in [
+            "`#ref(<sec>)`",
+            "`#cite(<key>)` and `a@b`",
+            "```typ\n#ref(<sec>) @sec\n```",
+            "#eval(\"#ref(<sec>)\", mode: \"markup\")",
+            "#link(\"mailto:me@example.org\")[me]",
+            "https://example.org/@me",
+            "$x <= y$",
+        ] {
+            assert_eq!(escape_content(s, true), s, "{s}");
+        }
     }
 
     #[test]
