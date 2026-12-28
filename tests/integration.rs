@@ -178,6 +178,42 @@ fn test_deleted_markup_label_and_ref_still_escaped() {
 }
 
 #[test]
+fn test_deleted_raw_text_is_not_escaped() {
+    for (old, new, raw) in [
+        (
+            "Use `#ref(<sec>)` here.\n",
+            "Use this here.\n",
+            "`#ref(<sec>)`",
+        ),
+        (
+            "```typ\n#ref(<sec>)\n```\n",
+            "New.\n",
+            "```typ\n#ref(<sec>)\n```",
+        ),
+    ] {
+        let output = run_diff(old, new);
+        assert!(
+            output.contains(&format!("#diff-deleted[{raw}]")),
+            "raw text should stay verbatim: {output}"
+        );
+        assert!(parses(&output), "output must compile: {output}");
+    }
+}
+
+#[test]
+fn test_deleted_string_argument_is_not_escaped() {
+    let output = run_diff(
+        "See #eval(\"#ref(<sec>)\", mode: \"markup\") for details.\n",
+        "See the document for details.\n",
+    );
+    assert!(
+        output.contains("#diff-deleted[#eval(\"#ref(<sec>)\", mode: \"markup\")]"),
+        "string should stay verbatim: {output}"
+    );
+    assert!(parses(&output), "output must compile: {output}");
+}
+
+#[test]
 fn test_markup_reference_paragraph() {
     let old = std::fs::read_to_string("tests/fixtures/markup-ref-start-old.typ").unwrap();
     let new = std::fs::read_to_string("tests/fixtures/markup-ref-start-new.typ").unwrap();
